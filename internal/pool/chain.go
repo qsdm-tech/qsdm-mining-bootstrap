@@ -15,6 +15,7 @@ type Poller struct {
 	Pool   *Pool
 	API    string // e.g. http://127.0.0.1:18080/api/v1
 	Client *http.Client
+	Logf   func(string, ...any) // optional: accepted settlements
 }
 
 func (pl *Poller) get(ctx context.Context, path string) ([]byte, error) {

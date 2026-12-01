@@ -68,6 +68,9 @@ func (p *Pool) Address(a pulse.Address) AddressStats {
 	}
 	out.OwedDust = p.chainPool.Owed[string(a)]
 	for _, b := range p.batches {
+		if b.TxID == "" {
+			continue // the node did not accept it
+		}
 		for _, py := range b.Expected {
 			if py.To == a {
 				out.ExpectedDust += py.Amount
@@ -133,6 +136,9 @@ func (p *Pool) hAddressPayouts(w http.ResponseWriter, r *http.Request) {
 	rows := [][]string{{"settlement_seq", "height", "time_utc", "expected_cell", "kind", "tx_id"}}
 	p.mu.Lock()
 	for _, b := range p.batches {
+		if b.TxID == "" {
+			continue
+		}
 		for _, py := range b.Expected {
 			if py.To == a {
 				rows = append(rows, []string{strconv.FormatUint(b.Seq, 10), strconv.FormatUint(b.Height, 10),

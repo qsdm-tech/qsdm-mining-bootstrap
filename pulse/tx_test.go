@@ -3,6 +3,8 @@ package pulse
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
+	"fmt"
 	"reflect"
 	"strings"
 	"testing"
@@ -89,5 +91,39 @@ func TestTxSigningBytesFeeIsPlainDecimal(t *testing.T) {
 	b := string(TxSigningBytes("a", 1, 0.00000001, []byte("{}")))
 	if !strings.Contains(b, `"fee":"0.00000001"`) {
 		t.Fatalf("fee encoding %q", b)
+	}
+}
+
+// SettlePayloadLen and BatchEncodedLen are what the pool sizes its batches by; they must be exact.
+func TestSettlePayloadSizing(t *testing.T) {
+	k, _ := NewKeyPair()
+	for _, n := range []int{1, 2, 100, 420} {
+		b := &Batch{Version: BatchVersion, PoolID: k.ID(), Seq: 9, Height: 1_250_000, FeeBPS: 100, FeeTo: Address(strings.Repeat("f", 64)), FloorDust: 10_000_000}
+		for i := 0; i < n; i++ {
+			id := fmt.Sprintf("%x%064x", i%25, i+1) // unique, of varied length
+			b.ProofIDs = append(b.ProofIDs, id)
+		}
+		b.Weights = []Weight{{Owner: Address(strings.Repeat("1", 64)), Weight: 5}, {Owner: Address(strings.Repeat("2", 64)), Weight: 7}}
+		sb, err := SignBatch(k, b)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if BatchEncodedLen(b) != len(sb.Body) {
+			t.Fatalf("n=%d: encoded length %d, computed %d", n, len(sb.Body), BatchEncodedLen(b))
+		}
+		payload, _ := json.Marshal(settleAction{"settle", hex.EncodeToString(sb.Body), hex.EncodeToString(sb.Sig)})
+		if SettlePayloadLen(len(sb.Body)) != len(payload) {
+			t.Fatalf("n=%d: payload %d, computed %d", n, len(payload), SettlePayloadLen(len(sb.Body)))
+		}
+	}
+	// A batch the node would refuse as malformed is refused here.
+	big := &SignedBatch{Body: make([]byte, 30_000), Sig: make([]byte, 4627)}
+	if _, err := SettleEnvelope(k, 0, big); err == nil {
+		t.Fatal("an oversized settle tx was signed")
+	}
+	fits := &SignedBatch{Body: make([]byte, (MaxTxPayload-SettlePayloadLen(0))/2), Sig: make([]byte, 4627)}
+	env, err := SettleEnvelope(k, 0, fits)
+	if err != nil || len(env.Payload) > MaxTxPayload || len(env.Payload) < MaxTxPayload-1 {
+		t.Fatalf("largest settle tx: %v, %d bytes", err, len(env.Payload))
 	}
 }

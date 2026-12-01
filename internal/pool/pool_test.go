@@ -39,6 +39,8 @@ type fakeProducer struct {
 	legacyStatus bool
 	nonce        uint64
 	submitted    []pulse.Envelope
+	refuse       string // answer every settle with this 422 message
+	lastSeq      uint64
 }
 
 func (f *fakeProducer) listed() []string {
@@ -63,7 +65,7 @@ func (f *fakeProducer) handler() http.Handler {
 	m.HandleFunc("/api/v1/pulse/state", func(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]any{"active": f.active(),
 			"pools": []ChainPool{{ID: r.URL.Query().Get("pool"), MaxFeeBPS: 300}},
-			"pool":  chainPoolState{Escrowed: f.escrowed, AccountNonce: f.nonce, AccountPresent: true, Members: f.listed()}})
+			"pool":  chainPoolState{LastSeq: f.lastSeq, Escrowed: f.escrowed, AccountNonce: f.nonce, AccountPresent: true, Members: f.listed()}})
 	})
 	m.HandleFunc("/api/v1/pulse/member", func(w http.ResponseWriter, r *http.Request) {
 		o := r.URL.Query().Get("owner")
@@ -87,6 +89,15 @@ func (f *fakeProducer) handler() http.Handler {
 		if err != nil || string(pulse.AddressOf(pk)) != env.Sender || env.Nonce != f.nonce ||
 			!pulse.Verify(pk, "", pulse.TxSigningBytes(env.Sender, env.Nonce, env.Fee, env.Payload), sig) {
 			http.Error(w, "bad envelope", 422)
+			return
+		}
+		// The node's chain.DecodePulseTx: a payload over 64 KiB is malformed (pkg/chain/pulse_state.go).
+		if len(env.Payload) == 0 || len(env.Payload) > 64<<10 {
+			http.Error(w, `{"message":"pulse: malformed PULSE transaction"}`, 422)
+			return
+		}
+		if f.refuse != "" {
+			http.Error(w, f.refuse, 422)
 			return
 		}
 		f.nonce++
@@ -140,6 +151,7 @@ func newTestPool(t *testing.T, preview bool) (*Pool, *pulse.KeyPair, *fakeProduc
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { p.Close() })
 	fp := &fakeProducer{tip: 1_118_166, pool: string(k.ID())}
 	srv := httptest.NewServer(fp.handler())
 	t.Cleanup(srv.Close)
@@ -272,13 +284,15 @@ func TestEndToEndPreviewThenSettlement(t *testing.T) {
 	if err := pl.Once(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	p.mu.Lock()
-	nb := len(p.batches)
+	recs, err := p.Batches(0, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nb := len(recs)
 	var rec BatchRecord
 	if nb > 0 {
-		rec = p.batches[0]
+		rec = recs[0]
 	}
-	p.mu.Unlock()
 	if nb != 1 || rec.Seq != 1 || len(rec.Weights) != 2 {
 		t.Fatalf("batches %d %+v", nb, rec)
 	}
@@ -326,6 +340,8 @@ func TestEndToEndPreviewThenSettlement(t *testing.T) {
 		t.Fatalf("weights %v", got)
 	}
 	// Restart from the journal: same window, same sequence, proof stays settled.
+	p.Close()
+	p.jr.Close()
 	jr2, err := OpenJournal(dir)
 	if err != nil {
 		t.Fatal(err)
@@ -335,11 +351,15 @@ func TestEndToEndPreviewThenSettlement(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer p2.Close()
 	p2.mu.Lock()
 	ok := p2.seq == 1 && len(p2.shares) == 2 && p2.proofs["proof-a"] == "" && len(p2.sess) == 2
 	p2.mu.Unlock()
 	if !ok {
 		t.Fatal("journal replay lost state")
+	}
+	if recs2, err := p2.Batches(0, 100); err != nil || len(recs2) != 1 || recs2[0].TxID != rec.TxID || len(recs2[0].Window) != len(rec.Window) || recs2[0].BodyHex != rec.BodyHex {
+		t.Fatalf("archived batch after restart: %v %+v", err, recs2)
 	}
 	if err := p2.ReportProof(alice.tok, "proof-a"); err == nil {
 		t.Fatal("a settled proof was reported again after restart")
@@ -430,13 +450,11 @@ func TestSettlementWeightsOnlyMembers(t *testing.T) {
 		if err := pl.Once(context.Background()); err != nil {
 			t.Fatal(err)
 		}
-		p.mu.Lock()
-		if len(p.batches) != 1 {
-			p.mu.Unlock()
-			t.Fatalf("noList=%v: batches %d", noList, len(p.batches))
+		recs, err := p.Batches(0, 100)
+		if err != nil || len(recs) != 1 {
+			t.Fatalf("noList=%v: batches %d (%v)", noList, len(recs), err)
 		}
-		rec := p.batches[0]
-		p.mu.Unlock()
+		rec := recs[0]
 		if len(rec.Weights) != 1 || rec.Weights[0].Owner != alice.k.ID() {
 			t.Fatalf("noList=%v: weights %v, want alice only", noList, rec.Weights)
 		}

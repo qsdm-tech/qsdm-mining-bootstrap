@@ -30,11 +30,19 @@ type Event struct {
 	Index      uint64       `json:"index,omitempty"` // share: the pool's running share number
 	Seq        uint64       `json:"seq,omitempty"`   // submitted: the batch
 	TxID       string       `json:"tx_id,omitempty"` // submitted: the node's tx ID
+	// Archive is a batch's place in the batch archive (byte offset + 1; 0: not archived). A batch event carries
+	// the slim record (no window log, body or signature); the full record is in the archive.
+	Archive int64 `json:"archive,omitempty"`
+	// meta (written last by a compaction): the counters a compacted journal no longer derives from its events.
+	// Index is the next share index, Seq the last batch sequence.
+	Accepted  uint64 `json:"accepted,omitempty"`
+	Solutions uint64 `json:"solutions,omitempty"`
 }
 
 // Journal is an append-only JSON-lines file, fsynced on every append.
 type Journal struct {
 	mu   sync.Mutex
+	dir  string
 	path string
 	f    *os.File
 }
@@ -49,7 +57,7 @@ func OpenJournal(dir string) (*Journal, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Journal{path: path, f: f}, nil
+	return &Journal{dir: dir, path: path, f: f}, nil
 }
 
 // Append writes one event and syncs it to disk.
@@ -94,6 +102,50 @@ func (j *Journal) Replay(apply func(Event)) error {
 		return err
 	}
 	return nil
+}
+
+// Size is the journal's current length in bytes.
+func (j *Journal) Size() int64 {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	st, err := j.f.Stat()
+	if err != nil {
+		return -1
+	}
+	return st.Size()
+}
+
+// replaceWith atomically makes the file at tmp (already written and synced) the journal: the old journal is
+// kept as a hard link at keep when keep is not empty, tmp is renamed over the journal, the directory is synced
+// and the journal is reopened for appends.
+func (j *Journal) replaceWith(tmp, keep string) error {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if keep != "" {
+		_ = os.Remove(keep)
+		if err := os.Link(j.path, keep); err != nil {
+			return fmt.Errorf("keep the old journal: %w", err)
+		}
+	}
+	// Close before the rename (Windows refuses to replace an open file), then reopen whichever file is in place.
+	_ = j.f.Close()
+	rerr := os.Rename(tmp, j.path)
+	if rerr == nil {
+		syncDir(j.dir)
+	}
+	f, err := os.OpenFile(j.path, os.O_CREATE|os.O_APPEND|os.O_RDWR, 0o600)
+	if err != nil {
+		return err
+	}
+	j.f = f
+	return rerr
+}
+
+func syncDir(dir string) {
+	if d, err := os.Open(dir); err == nil {
+		_ = d.Sync()
+		_ = d.Close()
+	}
 }
 
 // Close closes the file.

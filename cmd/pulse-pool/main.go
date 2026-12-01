@@ -3,6 +3,8 @@
 //	pulse-pool keygen -out /var/lib/pulse/pool.key   (prints only the pool ID)
 //	pulse-pool id -key /var/lib/pulse/pool.key        (prints the pool ID)
 //	pulse-pool serve -config /etc/pulse/pool.json
+//	pulse-pool compact -config /etc/pulse/pool.json [-dry-run] [-data-dir DIR]
+//	                                                  (offline, service stopped; reads no key)
 package main
 
 import (
@@ -38,6 +40,8 @@ func main() {
 		err = id(os.Args[2:])
 	case "serve":
 		err = serve(os.Args[2:])
+	case "compact":
+		err = compact(os.Args[2:])
 	default:
 		err = fmt.Errorf("unknown command %q", os.Args[1])
 	}
@@ -106,21 +110,64 @@ func id(args []string) error {
 	return nil
 }
 
+func readConfig(path string) (pool.Config, error) {
+	var cfg pool.Config
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return cfg, err
+	}
+	d := json.NewDecoder(strings.NewReader(string(b)))
+	d.DisallowUnknownFields()
+	if err := d.Decode(&cfg); err != nil {
+		return cfg, fmt.Errorf("config: %w", err)
+	}
+	return cfg, cfg.Validate()
+}
+
+// compact loads the journal the way serve does at boot (older full batch records move to the archive) and
+// compacts it, checking the compacted journal replays to the same state. Run it with the service stopped.
+func compact(args []string) error {
+	fs := flag.NewFlagSet("compact", flag.ExitOnError)
+	cp := fs.String("config", "", "config file (JSON)")
+	dir := fs.String("data-dir", "", "journal directory (default: the config's data_dir)")
+	dry := fs.Bool("dry-run", false, "check only: change nothing in the data directory")
+	_ = fs.Parse(args)
+	cfg, err := readConfig(*cp)
+	if err != nil {
+		return err
+	}
+	if *dir != "" {
+		cfg.DataDir = *dir
+	}
+	start := time.Now()
+	rep, err := pool.Compact(cfg, *dry)
+	if err != nil {
+		return fmt.Errorf("compact: %w (%s)", err, rep)
+	}
+	fmt.Printf("PULSE-COMPACT OK %s seconds=%.1f peak_rss_kb=%s\n", rep, time.Since(start).Seconds(), peakRSS())
+	return nil
+}
+
+// peakRSS is the process's peak resident memory (Linux VmHWM), or "?" elsewhere.
+func peakRSS() string {
+	b, err := os.ReadFile("/proc/self/status")
+	if err != nil {
+		return "?"
+	}
+	for _, l := range strings.Split(string(b), "\n") {
+		if v, ok := strings.CutPrefix(l, "VmHWM:"); ok {
+			return strings.TrimSuffix(strings.TrimSpace(v), " kB")
+		}
+	}
+	return "?"
+}
+
 func serve(args []string) error {
 	fs := flag.NewFlagSet("serve", flag.ExitOnError)
 	cp := fs.String("config", "", "config file (JSON)")
 	_ = fs.Parse(args)
-	b, err := os.ReadFile(*cp)
+	cfg, err := readConfig(*cp)
 	if err != nil {
-		return err
-	}
-	var cfg pool.Config
-	d := json.NewDecoder(strings.NewReader(string(b)))
-	d.DisallowUnknownFields()
-	if err := d.Decode(&cfg); err != nil {
-		return fmt.Errorf("config: %w", err)
-	}
-	if err := cfg.Validate(); err != nil {
 		return err
 	}
 	k, err := loadKey(cfg.KeyFile)
@@ -136,9 +183,10 @@ func serve(args []string) error {
 	if err != nil {
 		return err
 	}
+	defer p.Close()
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	pl := &pool.Poller{Pool: p, API: strings.TrimRight(cfg.ProducerAPI, "/"), Client: &http.Client{Timeout: 10 * time.Second}}
+	pl := &pool.Poller{Pool: p, API: strings.TrimRight(cfg.ProducerAPI, "/"), Client: &http.Client{Timeout: 10 * time.Second}, Logf: log.Printf}
 	go pl.Run(ctx, time.Duration(cfg.PollSeconds)*time.Second, log.Printf)
 	srv := &http.Server{Addr: cfg.Listen, Handler: p.Handler(), ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout: 15 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second}

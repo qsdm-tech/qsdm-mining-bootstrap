@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -108,7 +109,7 @@ func (p *Pool) hStats(w http.ResponseWriter, _ *http.Request) {
 		workers[string(s.Owner)+"."+s.Worker] = true
 	}
 	st := p.stats
-	nb := len(p.batches)
+	nb := p.settledLocked()
 	var job *Job
 	if len(p.order) > 0 {
 		job = p.jobs[p.order[len(p.order)-1]]
@@ -146,24 +147,54 @@ func (p *Pool) hWindow(w http.ResponseWriter, _ *http.Request) {
 
 func (p *Pool) hBatches(w http.ResponseWriter, r *http.Request) {
 	from, _ := strconv.ParseUint(r.URL.Query().Get("from"), 10, 64)
+	recs, err := p.Batches(from, 100)
+	if err != nil {
+		fail(w, 500, "batch archive: "+err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]any{"pool_id": p.key.ID(), "batches": recs})
+}
+
+// Batches returns up to max accepted settlements with seq >= from, oldest first, read from the archive.
+func (p *Pool) Batches(from uint64, max int) ([]BatchRecord, error) {
 	p.mu.Lock()
-	var out []BatchRecord
-	for _, b := range p.batches {
-		if b.Seq >= from {
-			out = append(out, b)
-		}
-		if len(out) >= 100 {
-			break
+	i := sort.Search(len(p.batches), func(i int) bool { return p.batches[i].Seq >= from })
+	var refs []batchSummary
+	for ; i < len(p.batches) && len(refs) < max; i++ {
+		if p.batches[i].TxID != "" {
+			refs = append(refs, p.batches[i])
 		}
 	}
 	p.mu.Unlock()
-	writeJSON(w, 200, map[string]any{"pool_id": p.key.ID(), "batches": out})
+	out := []BatchRecord{}
+	for _, b := range refs {
+		if b.Archive == 0 || p.arch == nil {
+			continue // accepted before the archive existed and not kept in full
+		}
+		rec, err := p.arch.Read(b.Archive)
+		if err != nil {
+			return nil, fmt.Errorf("seq %d: %w", b.Seq, err)
+		}
+		out = append(out, *rec)
+	}
+	return out, nil
+}
+
+// settled counts the settlements the node accepted.
+func (p *Pool) settledLocked() int {
+	n := 0
+	for _, b := range p.batches {
+		if b.TxID != "" {
+			n++
+		}
+	}
+	return n
 }
 
 func (p *Pool) hMetrics(w http.ResponseWriter, _ *http.Request) {
 	mode, c := p.mode()
 	p.mu.Lock()
-	st, nb, ns := p.stats, len(p.batches), len(p.sess)
+	st, nb, ns := p.stats, p.settledLocked(), len(p.sess)
 	p.mu.Unlock()
 	w.Header().Set("Content-Type", "text/plain; version=0.0.4")
 	active := 0
