@@ -31,13 +31,14 @@ var liveWork = func() []byte {
 // QSDM producer (release rc1114): it checks every settle envelope's signature with
 // the shared signing bytes and records it.
 type fakeProducer struct {
-	tip, act  uint64
-	escrowed  []EscrowedProof
-	members   []string
-	pool      string
-	noList    bool // the node does not list members (before rc1116): the pool asks /pulse/member
-	nonce     uint64
-	submitted []pulse.Envelope
+	tip, act     uint64
+	escrowed     []EscrowedProof
+	members      []string
+	pool         string
+	noList       bool // the node does not list members (before rc1116): the pool asks /pulse/member
+	legacyStatus bool
+	nonce        uint64
+	submitted    []pulse.Envelope
 }
 
 func (f *fakeProducer) listed() []string {
@@ -52,7 +53,11 @@ func (f *fakeProducer) active() bool { return f.act > 0 && f.tip+1 >= f.act }
 func (f *fakeProducer) handler() http.Handler {
 	m := http.NewServeMux()
 	m.HandleFunc("/api/v1/status", func(w http.ResponseWriter, _ *http.Request) {
-		fmt.Fprintf(w, `{"chain_tip":%d,"pulse_activation_height":%d,"pulse_active":%v}`, f.tip, f.act, f.active())
+		if f.legacyStatus {
+			fmt.Fprintf(w, `{"chain_tip":%d,"pulse_activation_height":%d,"pulse_active":%v}`, f.tip, f.act, f.active())
+			return
+		}
+		fmt.Fprintf(w, `{"chain_tip":%d,"consensus_auth":{"pulse_activation_height":%d,"pulse_active":%v}}`, f.tip, f.act, f.active())
 	})
 	m.HandleFunc("/api/v1/mining/work", func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write(liveWork) })
 	m.HandleFunc("/api/v1/pulse/state", func(w http.ResponseWriter, r *http.Request) {
@@ -92,6 +97,34 @@ func (f *fakeProducer) handler() http.Handler {
 }
 
 func feeAddr() string { return strings.Repeat("f", 64) }
+
+func TestPollerTracksPulseActivation(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		legacy bool
+	}{{"consensus_auth", false}, {"top_level", true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, _, producer, poller, _ := newTestPool(t, false)
+			producer.legacyStatus = tc.legacy
+			producer.act = 1_210_000
+			producer.tip = producer.act - 2
+			for _, want := range []struct {
+				mode   string
+				active bool
+			}{{"preview", false}, {"active", true}} {
+				if err := poller.Once(context.Background()); err != nil {
+					t.Fatal(err)
+				}
+				mode, status := p.mode()
+				if mode != want.mode || status.Active() != want.active || status.ActivationHeight != producer.act || len(status.Pools) != 1 {
+					t.Fatalf("tip %d: got mode %q and status %+v, want %q at activation height %d with one pool",
+						producer.tip, mode, status, want.mode, producer.act)
+				}
+				producer.tip++
+			}
+		})
+	}
+}
 
 func newTestPool(t *testing.T, preview bool) (*Pool, *pulse.KeyPair, *fakeProducer, *Poller, string) {
 	t.Helper()
