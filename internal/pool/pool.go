@@ -669,7 +669,10 @@ func (p *Pool) apply(ev Event) {
 			s.LastSeen = ev.At
 		}
 		if len(p.shares) > keepShares {
-			p.shares = append([]acceptedShare(nil), p.shares[len(p.shares)-keepShares:]...)
+			// Reslice, do not copy: copying 200,000 shares on every share past the bound made a replay of a
+			// journal with more shares quadratic (minutes for the 2026-12-01 journal). The next append that
+			// outgrows the backing array copies only the kept shares, so the dropped ones are freed then.
+			p.shares = p.shares[len(p.shares)-keepShares:]
 		}
 	case "proof":
 		p.proofs[ev.ProofID] = pulse.Address(ev.Owner)
