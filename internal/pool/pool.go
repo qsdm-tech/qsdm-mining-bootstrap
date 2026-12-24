@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"log"
 	"math/big"
 	"sort"
 	"strconv"
@@ -84,6 +85,7 @@ func (c *Config) Validate() error {
 }
 
 type session struct {
+	Raw       string // the login as registered (the journal's form)
 	Login     pulse.Login
 	MinDiff   uint64
 	FixedDiff uint64
@@ -109,13 +111,27 @@ type BatchRecord struct {
 	Pooled   uint64           `json:"pooled_dust"`
 	Expected []pulse.Payout   `json:"expected_payouts"`
 	TxID     string           `json:"tx_id,omitempty"` // set once the node accepted the settle tx
-	Seq      uint64           `json:"seq"`
-	Height   uint64           `json:"height"`
-	BodyHex  string           `json:"body"`
-	SigHex   string           `json:"signature"`
-	Proofs   []string         `json:"proof_ids"`
-	Weights  []pulse.Weight   `json:"weights"`
-	Created  time.Time        `json:"created"`
+	// Deferred counts the escrowed proofs this batch left for the next ones: a settle tx must fit the node's
+	// payload limit (pulse.MaxTxPayload), so a backlog is settled oldest first over several blocks.
+	Deferred int            `json:"deferred_proofs,omitempty"`
+	Seq      uint64         `json:"seq"`
+	Height   uint64         `json:"height"`
+	BodyHex  string         `json:"body"`
+	SigHex   string         `json:"signature"`
+	Proofs   []string       `json:"proof_ids"`
+	Weights  []pulse.Weight `json:"weights"`
+	Created  time.Time      `json:"created"`
+}
+
+// batchSummary is what the pool keeps in memory of one settlement; the full record is in the archive.
+type batchSummary struct {
+	Seq, Height uint64
+	Created     time.Time
+	TxID        string
+	FeeBPS      uint16
+	Pooled      uint64
+	Expected    []pulse.Payout
+	Archive     int64 // offset + 1 in the archive; 0: none
 }
 
 // ChainStatus is what the pool knows of the producer.
@@ -143,7 +159,10 @@ type Pool struct {
 	cfg       Config
 	key       *pulse.KeyPair
 	jr        *Journal
+	arch      *Archive // nil without a journal (tests)
 	now       func() time.Time
+	wmu       sync.Mutex // serializes record (journal append + apply) and compaction
+	since     int        // journal events since the last compaction
 	mu        sync.Mutex
 	jobs      map[string]*Job
 	order     []string
@@ -152,7 +171,8 @@ type Pool struct {
 	seen      map[string]bool // job|nonce|count
 	shares    []acceptedShare // oldest first
 	proofs    map[string]pulse.Address
-	batches   []BatchRecord
+	batches   []batchSummary // oldest first
+	batchAt   map[uint64]int // seq -> index in batches
 	seq       uint64
 	nextIndex uint64
 	chainPool chainPoolState
@@ -162,19 +182,42 @@ type Pool struct {
 
 const keepJobs = 16
 
-// New makes a pool; jr may be nil in tests.
+// keepShares is how many accepted shares the pool keeps (the newest); a TIDES window is far smaller. It is also
+// how many journal events pass between two compactions.
+const keepShares = 200_000
+
+// compactEvery is the number of journal events between two compactions (keepShares; tests lower it).
+var compactEvery = keepShares
+
+func newPool(cfg Config, key *pulse.KeyPair, jr *Journal) *Pool {
+	return &Pool{cfg: cfg, key: key, jr: jr, now: time.Now, jobs: map[string]*Job{}, dags: map[string]qsdmpow.DAG{},
+		sess: map[string]*session{}, seen: map[string]bool{}, proofs: map[string]pulse.Address{}, batchAt: map[uint64]int{}}
+}
+
+// New makes a pool; jr may be nil in tests. With a journal it loads the state by streaming the journal (memory
+// stays bounded: batch window logs are never held), moves the full records of an older journal's accepted
+// batches into the archive, and compacts the journal, checking that the compacted journal replays to the same state.
 func New(cfg Config, key *pulse.KeyPair, jr *Journal) (*Pool, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
-	p := &Pool{cfg: cfg, key: key, jr: jr, now: time.Now, jobs: map[string]*Job{}, dags: map[string]qsdmpow.DAG{},
-		sess: map[string]*session{}, seen: map[string]bool{}, proofs: map[string]pulse.Address{}}
+	p := newPool(cfg, key, jr)
 	if jr != nil {
-		if err := jr.Replay(p.apply); err != nil {
-			return nil, err
+		rep, err := p.load()
+		if err != nil {
+			return nil, fmt.Errorf("load journal: %w (%s)", err, rep)
 		}
+		log.Printf("journal loaded and compacted: %s", rep)
 	}
 	return p, nil
+}
+
+// Close closes the batch archive (the journal belongs to the caller).
+func (p *Pool) Close() error {
+	if p.arch != nil {
+		return p.arch.Close()
+	}
+	return nil
 }
 
 // SetChain records the producer status.
@@ -480,18 +523,15 @@ func (p *Pool) Settle(height uint64) (*BatchRecord, error) {
 	for _, w := range weights {
 		inWindow[w.Owner] = true
 	}
-	var pending []string
-	var pooled uint64
+	var cands []EscrowedProof
 	for _, e := range cs.Escrowed {
-		if e.Height <= height && inWindow[pulse.Address(e.Owner)] && len(pending) < pulse.MaxBatchProofs {
-			pending = append(pending, e.ProofID)
-			pooled += e.Dust
+		if e.Height <= height && inWindow[pulse.Address(e.Owner)] {
+			cands = append(cands, e)
 		}
 	}
-	if len(pending) == 0 {
+	if len(cands) == 0 {
 		return nil, nil
 	}
-	sort.Strings(pending)
 	p.mu.Lock()
 	seq := p.seq
 	if cs.LastSeq > seq {
@@ -501,10 +541,38 @@ func (p *Pool) Settle(height uint64) (*BatchRecord, error) {
 	p.mu.Unlock()
 	fee := p.cfg.FeeAt(p.now())
 	b := &pulse.Batch{Version: pulse.BatchVersion, PoolID: p.key.ID(), Seq: seq, Height: height, FeeBPS: fee,
-		FeeTo: pulse.Address(strings.ToLower(p.cfg.FeeTo)), FloorDust: p.cfg.FloorDust, ProofIDs: pending, Weights: weights}
+		FeeTo: pulse.Address(strings.ToLower(p.cfg.FeeTo)), FloorDust: p.cfg.FloorDust, Weights: weights}
+	// The settle tx must fit the node's payload limit (pulse.MaxTxPayload): take the oldest escrowed proofs that
+	// fit and leave the rest to the next blocks' batches.
+	sort.Slice(cands, func(i, j int) bool {
+		if cands[i].Height != cands[j].Height {
+			return cands[i].Height < cands[j].Height
+		}
+		return cands[i].ProofID < cands[j].ProofID
+	})
+	var pending []string
+	var pooled uint64
+	bodyLen := pulse.BatchEncodedLen(b)
+	for _, e := range cands {
+		add := 2 + len(e.ProofID)
+		if len(pending) == pulse.MaxBatchProofs || pulse.SettlePayloadLen(bodyLen+add) > pulse.MaxTxPayload {
+			break
+		}
+		bodyLen += add
+		pending = append(pending, e.ProofID)
+		pooled += e.Dust
+	}
+	if len(pending) == 0 {
+		return nil, fmt.Errorf("the window's %d weights alone fill the node's %d-byte PULSE payload limit", len(weights), pulse.MaxTxPayload)
+	}
+	sort.Strings(pending)
+	b.ProofIDs = pending
 	sb, err := pulse.SignBatch(p.key, b)
 	if err != nil {
 		return nil, err
+	}
+	if n := pulse.SettlePayloadLen(len(sb.Body)); n > pulse.MaxTxPayload {
+		return nil, fmt.Errorf("settle seq %d: payload %d bytes is above the node's limit %d", seq, n, pulse.MaxTxPayload)
 	}
 	owed := map[pulse.Address]uint64{}
 	for k, v := range cs.Owed {
@@ -515,13 +583,28 @@ func (p *Pool) Settle(height uint64) (*BatchRecord, error) {
 	if err != nil {
 		return nil, err
 	}
+	// The record is journaled (and archived) only once the node accepts the settle tx (Poller.Submit): a batch
+	// the node refuses leaves no trace but a log line, and the next block's batch replaces it.
 	rec := BatchRecord{Seq: seq, Height: height, BodyHex: hex.EncodeToString(sb.Body), SigHex: hex.EncodeToString(sb.Sig),
 		Proofs: pending, Weights: weights, Created: p.now(), FeeBPS: fee, Target: target, Window: log,
-		Pooled: pooled, Expected: split.Payouts}
-	if err := p.record(Event{Type: "batch", Batch: &rec, At: p.now()}); err != nil {
-		return nil, err
-	}
+		Pooled: pooled, Expected: split.Payouts, Deferred: len(cands) - len(pending)}
 	return &rec, nil
+}
+
+// accepted journals a batch the node accepted: the full record goes to the archive, the journal gets the slim
+// record with the archive offset.
+func (p *Pool) accepted(rec *BatchRecord) error {
+	var ref int64
+	if p.arch != nil {
+		r, err := p.arch.Append(rec)
+		if err != nil {
+			return err
+		}
+		ref = r
+	}
+	slim := *rec
+	slim.Window, slim.BodyHex, slim.SigHex, slim.Weights = nil, "", "", nil
+	return p.record(Event{Type: "batch", Batch: &slim, Archive: ref, At: p.now()})
 }
 
 // windowLog is the newest-first share log that fills target (the published
@@ -540,12 +623,26 @@ func (p *Pool) windowLog(target uint64) ([]pulse.LogShare, uint64) {
 }
 
 func (p *Pool) record(ev Event) error {
+	p.wmu.Lock()
+	defer p.wmu.Unlock()
 	if p.jr != nil {
 		if err := p.jr.Append(ev); err != nil {
 			return err
 		}
 	}
 	p.apply(ev)
+	if p.jr != nil {
+		p.since++
+		if p.since >= compactEvery {
+			// The event is recorded either way; a failed compaction is tried again after as many events.
+			p.since = 0
+			if rep, err := p.compactLocked(""); err != nil {
+				log.Printf("journal compaction failed (the journal is unchanged): %v", err)
+			} else {
+				log.Printf("journal compacted: %s", rep)
+			}
+		}
+	}
 	return nil
 }
 
@@ -557,7 +654,7 @@ func (p *Pool) apply(ev Event) {
 	case "session":
 		l, err := pulse.ParseLogin(ev.Login)
 		if err == nil {
-			p.sess[ev.Session] = &session{Login: l, FixedDiff: ev.FixedDiff, MinDiff: ev.MinDiff, LastSeen: ev.At}
+			p.sess[ev.Session] = &session{Raw: ev.Login, Login: l, FixedDiff: ev.FixedDiff, MinDiff: ev.MinDiff, LastSeen: ev.At}
 		}
 	case "share":
 		if ev.Index >= p.nextIndex {
@@ -571,27 +668,32 @@ func (p *Pool) apply(ev Event) {
 		if s := p.sess[ev.Session]; s != nil {
 			s.LastSeen = ev.At
 		}
-		const keepShares = 200_000
 		if len(p.shares) > keepShares {
-			p.shares = append([]acceptedShare(nil), p.shares[len(p.shares)-keepShares:]...)
+			// Reslice, do not copy: copying 200,000 shares on every share past the bound made a replay of a
+			// journal with more shares quadratic (minutes for the 2026-12-01 journal). The next append that
+			// outgrows the backing array copies only the kept shares, so the dropped ones are freed then.
+			p.shares = p.shares[len(p.shares)-keepShares:]
 		}
 	case "proof":
 		p.proofs[ev.ProofID] = pulse.Address(ev.Owner)
-	case "submitted":
-		for i := range p.batches {
-			if p.batches[i].Seq == ev.Seq {
-				p.batches[i].TxID = ev.TxID
-			}
+	case "submitted": // journals before 2026-12-01: the node's tx ID for an earlier batch event
+		if i, ok := p.batchAt[ev.Seq]; ok {
+			p.batches[i].TxID = ev.TxID
 		}
 	case "batch":
-		if ev.Batch != nil {
-			p.batches = append(p.batches, *ev.Batch)
-			if ev.Batch.Seq > p.seq {
-				p.seq = ev.Batch.Seq
+		if b := ev.Batch; b != nil {
+			if b.Seq > p.seq {
+				p.seq = b.Seq
 			}
-			for _, id := range ev.Batch.Proofs {
+			for _, id := range b.Proofs {
 				p.proofs[id] = "" // settled: kept so it cannot be reported again
 			}
+			// Only the summary stays in memory; window logs, bodies and signatures live in the archive.
+			p.batchAt[b.Seq] = len(p.batches)
+			p.batches = append(p.batches, batchSummary{Seq: b.Seq, Height: b.Height, Created: b.Created, TxID: b.TxID,
+				FeeBPS: b.FeeBPS, Pooled: b.Pooled, Expected: b.Expected, Archive: ev.Archive})
 		}
+	case "meta": // a compacted journal's counters
+		p.nextIndex, p.seq, p.stats.accepted, p.stats.solutions = ev.Index, ev.Seq, ev.Accepted, ev.Solutions
 	}
 }

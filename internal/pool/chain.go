@@ -15,6 +15,7 @@ type Poller struct {
 	Pool   *Pool
 	API    string // e.g. http://127.0.0.1:18080/api/v1
 	Client *http.Client
+	Logf   func(string, ...any) // optional: accepted settlements
 }
 
 func (pl *Poller) get(ctx context.Context, path string) ([]byte, error) {
@@ -44,13 +45,20 @@ func (pl *Poller) Once(ctx context.Context) error {
 		pl.Pool.SetChain(ChainStatus{Seen: pl.Pool.now(), Err: err.Error()})
 		return err
 	}
-	var st struct {
-		ChainTip              uint64 `json:"chain_tip"`
+	type pulseStatus struct {
 		PulseActivationHeight uint64 `json:"pulse_activation_height"`
 		PulseActive           bool   `json:"pulse_active"`
 	}
+	var st struct {
+		ChainTip      uint64       `json:"chain_tip"`
+		pulseStatus                // Older status responses put these fields at the top level.
+		ConsensusAuth *pulseStatus `json:"consensus_auth"`
+	}
 	if err := json.Unmarshal(sb, &st); err != nil {
 		return err
+	}
+	if st.ConsensusAuth != nil {
+		st.pulseStatus = *st.ConsensusAuth
 	}
 	prev := pl.Pool.chainTip()
 	pl.Pool.mu.Lock()

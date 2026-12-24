@@ -6,9 +6,12 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/qsdm-tech/qsdm-mining-bootstrap/pulse"
 )
 
 // MaxBody bounds every request body (a registration carries a 2,592-byte
@@ -22,6 +25,7 @@ func (p *Pool) Handler() http.Handler {
 	m.HandleFunc("GET /pool/api/v1/stats", p.hStats)
 	m.HandleFunc("GET /pool/api/v1/window", p.hWindow)
 	m.HandleFunc("GET /pool/api/v1/batches", p.hBatches)
+	m.HandleFunc("GET /pool/api/v1/batches/{seq}", p.hBatch)
 	m.HandleFunc("GET /pool/api/v1/metrics", p.hMetrics)
 	m.HandleFunc("POST /pool/api/v1/register", p.hRegister)
 	m.HandleFunc("GET /pool/api/v1/work", p.hWork)
@@ -108,7 +112,7 @@ func (p *Pool) hStats(w http.ResponseWriter, _ *http.Request) {
 		workers[string(s.Owner)+"."+s.Worker] = true
 	}
 	st := p.stats
-	nb := len(p.batches)
+	nb := p.settledLocked()
 	var job *Job
 	if len(p.order) > 0 {
 		job = p.jobs[p.order[len(p.order)-1]]
@@ -144,26 +148,107 @@ func (p *Pool) hWindow(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, 200, map[string]any{"job_id": j.ID, "window_target": j.WindowTarget, "filled": fill, "weights": ws})
 }
 
+// A batch's window log is most of its size (about 0.2 MB), so the list leaves it
+// out and GET /batches/{seq} returns it with the one batch.
+const (
+	defaultBatchLimit = 20
+	maxBatchLimit     = 100
+)
+
+// listedBatch is a batch as the list shows it: every signed field, and the
+// length of the window log in place of the log (the outer field hides the
+// embedded one of the same JSON name).
+type listedBatch struct {
+	BatchRecord
+	Window        []pulse.LogShare `json:"window_log,omitempty"`
+	WindowEntries int              `json:"window_entries"`
+}
+
 func (p *Pool) hBatches(w http.ResponseWriter, r *http.Request) {
-	from, _ := strconv.ParseUint(r.URL.Query().Get("from"), 10, 64)
+	from, limit := uint64(0), defaultBatchLimit
+	var err, lerr error
+	q := r.URL.Query()
+	if v := q.Get("from"); v != "" {
+		from, err = strconv.ParseUint(v, 10, 64)
+	}
+	if v := q.Get("limit"); v != "" {
+		limit, lerr = strconv.Atoi(v)
+	}
+	if err != nil || lerr != nil || limit < 1 {
+		fail(w, 400, "from and limit must be whole numbers, limit at least 1")
+		return
+	}
+	recs, err := p.Batches(from, min(limit, maxBatchLimit))
+	if err != nil {
+		fail(w, 500, "batch archive: "+err.Error())
+		return
+	}
+	out := make([]listedBatch, len(recs))
+	for i, rec := range recs {
+		out[i] = listedBatch{BatchRecord: rec, WindowEntries: len(rec.Window)}
+	}
+	writeJSON(w, 200, map[string]any{"pool_id": p.key.ID(), "batches": out})
+}
+
+// hBatch returns one accepted settlement in full, with the window log.
+func (p *Pool) hBatch(w http.ResponseWriter, r *http.Request) {
+	seq, err := strconv.ParseUint(r.PathValue("seq"), 10, 64)
+	if err != nil {
+		fail(w, 400, "the batch number must be a whole number")
+		return
+	}
+	recs, err := p.Batches(seq, 1)
+	if err != nil {
+		fail(w, 500, "batch archive: "+err.Error())
+		return
+	}
+	if len(recs) == 0 || recs[0].Seq != seq {
+		fail(w, 404, "no such settled batch")
+		return
+	}
+	writeJSON(w, 200, map[string]any{"pool_id": p.key.ID(), "batch": recs[0]})
+}
+
+// Batches returns up to max accepted settlements with seq >= from, oldest first, read from the archive.
+func (p *Pool) Batches(from uint64, max int) ([]BatchRecord, error) {
 	p.mu.Lock()
-	var out []BatchRecord
-	for _, b := range p.batches {
-		if b.Seq >= from {
-			out = append(out, b)
-		}
-		if len(out) >= 100 {
-			break
+	i := sort.Search(len(p.batches), func(i int) bool { return p.batches[i].Seq >= from })
+	var refs []batchSummary
+	for ; i < len(p.batches) && len(refs) < max; i++ {
+		if p.batches[i].TxID != "" {
+			refs = append(refs, p.batches[i])
 		}
 	}
 	p.mu.Unlock()
-	writeJSON(w, 200, map[string]any{"pool_id": p.key.ID(), "batches": out})
+	out := []BatchRecord{}
+	for _, b := range refs {
+		if b.Archive == 0 || p.arch == nil {
+			continue // accepted before the archive existed and not kept in full
+		}
+		rec, err := p.arch.Read(b.Archive)
+		if err != nil {
+			return nil, fmt.Errorf("seq %d: %w", b.Seq, err)
+		}
+		out = append(out, *rec)
+	}
+	return out, nil
+}
+
+// settled counts the settlements the node accepted.
+func (p *Pool) settledLocked() int {
+	n := 0
+	for _, b := range p.batches {
+		if b.TxID != "" {
+			n++
+		}
+	}
+	return n
 }
 
 func (p *Pool) hMetrics(w http.ResponseWriter, _ *http.Request) {
 	mode, c := p.mode()
 	p.mu.Lock()
-	st, nb, ns := p.stats, len(p.batches), len(p.sess)
+	st, nb, ns := p.stats, p.settledLocked(), len(p.sess)
 	p.mu.Unlock()
 	w.Header().Set("Content-Type", "text/plain; version=0.0.4")
 	active := 0

@@ -4,7 +4,10 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strconv"
+
+	"github.com/cloudflare/circl/sign/mldsa/mldsa87"
 )
 
 // TxDomain separates PULSE transaction signatures (the node's
@@ -53,13 +56,42 @@ func SignEnvelope(k *KeyPair, nonce uint64, fee float64, action any) (*Envelope,
 		PublicKey: hex.EncodeToString(k.Pub.Bytes()), Signature: hex.EncodeToString(sig)}, nil
 }
 
-// SettleEnvelope is the pool's settle transaction for a signed batch.
+// MaxTxPayload is the node's bound on a PULSE transaction's payload. The node's chain.DecodePulseTx
+// (pkg/chain/pulse_state.go) refuses a longer payload with the bare error "pulse: malformed PULSE transaction",
+// so a settle tx must stay within it. It is the node's number, not a pool policy.
+const MaxTxPayload = 64 << 10
+
+// settleAction is the payload of the pool's settle transaction.
+type settleAction struct {
+	Op       string `json:"op"`
+	Batch    string `json:"batch"`
+	BatchSig string `json:"batch_sig"`
+}
+
+// SettlePayloadLen is the exact payload length of the settle transaction for a batch body of bodyLen bytes and
+// an ML-DSA-87 batch signature: both travel in hex inside a fixed JSON object.
+func SettlePayloadLen(bodyLen int) int {
+	return len(`{"op":"settle","batch":"`) + 2*bodyLen + len(`","batch_sig":"`) + 2*mldsa87.SignatureSize + len(`"}`)
+}
+
+// BatchEncodedLen is len(b.Encode()) for a batch that passes its checks, computed without encoding: the fixed
+// header, each proof ID with its 2-byte length, and 40 bytes per weight.
+func BatchEncodedLen(b *Batch) int {
+	n := 1 + 32 + 8 + 8 + 2 + 32 + 8 + 4 + 4 + 40*len(b.Weights)
+	for _, id := range b.ProofIDs {
+		n += 2 + len(id)
+	}
+	return n
+}
+
+// SettleEnvelope is the pool's settle transaction for a signed batch. It refuses a batch whose payload the node
+// would refuse as malformed (longer than MaxTxPayload).
 func SettleEnvelope(k *KeyPair, nonce uint64, sb *SignedBatch) (*Envelope, error) {
-	return SignEnvelope(k, nonce, 0, struct {
-		Op       string `json:"op"`
-		Batch    string `json:"batch"`
-		BatchSig string `json:"batch_sig"`
-	}{"settle", hex.EncodeToString(sb.Body), hex.EncodeToString(sb.Sig)})
+	a := settleAction{"settle", hex.EncodeToString(sb.Body), hex.EncodeToString(sb.Sig)}
+	if n := len(a.Op) + len(a.Batch) + len(a.BatchSig) + len(`{"op":"","batch":"","batch_sig":""}`); n > MaxTxPayload {
+		return nil, fmt.Errorf("pulse: settle payload is %d bytes; the node takes at most %d", n, MaxTxPayload)
+	}
+	return SignEnvelope(k, nonce, 0, a)
 }
 
 // Receipt is the pool's signed statement that one share was counted. A miner

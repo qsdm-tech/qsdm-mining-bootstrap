@@ -136,7 +136,14 @@ func (pl *Poller) Submit(ctx context.Context, rec *BatchRecord) error {
 	pl.Pool.mu.Lock()
 	pl.Pool.chainPool.AccountNonce++
 	pl.Pool.mu.Unlock()
-	return pl.Pool.record(Event{Type: "submitted", Seq: rec.Seq, TxID: ok.TxID, At: pl.Pool.now()})
+	rec.TxID = ok.TxID
+	if err := pl.Pool.accepted(rec); err != nil {
+		return fmt.Errorf("settle seq %d accepted as %s, but journaling it failed: %w", rec.Seq, ok.TxID, err)
+	}
+	if pl.Logf != nil {
+		pl.Logf("settle seq %d: accepted as %s (%d proofs, %d left for the next batches)", rec.Seq, ok.TxID, len(rec.Proofs), rec.Deferred)
+	}
+	return nil
 }
 
 // memberWeights keeps the window weights whose owner is an on-chain member of this pool.
