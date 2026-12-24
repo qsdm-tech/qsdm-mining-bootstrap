@@ -67,6 +67,9 @@ func (c *Config) Validate() error {
 	if c.FeeNoticeDays == 0 {
 		c.FeeNoticeDays = 30
 	}
+	if c.FeeNoticeDays < 0 {
+		return errors.New("config: fee_notice_days must not be negative")
+	}
 	if c.FeeBPS > NetworkMaxFeeBPS || c.FeeNextBPS > NetworkMaxFeeBPS {
 		return fmt.Errorf("config: the network caps every authorized pool's fee at %d bps", NetworkMaxFeeBPS)
 	}
@@ -177,6 +180,7 @@ type Pool struct {
 	nextIndex uint64
 	chainPool chainPoolState
 	chain     ChainStatus
+	fee       *FeeRecord // the published fee (nil: none recorded yet)
 	stats     struct{ accepted, rejected, solutions uint64 }
 }
 
@@ -208,6 +212,10 @@ func New(cfg Config, key *pulse.KeyPair, jr *Journal) (*Pool, error) {
 			return nil, fmt.Errorf("load journal: %w (%s)", err, rep)
 		}
 		log.Printf("journal loaded and compacted: %s", rep)
+		if err := p.publishFee(); err != nil {
+			p.Close()
+			return nil, fmt.Errorf("config: %w", err)
+		}
 	}
 	return p, nil
 }
@@ -693,6 +701,8 @@ func (p *Pool) apply(ev Event) {
 			p.batches = append(p.batches, batchSummary{Seq: b.Seq, Height: b.Height, Created: b.Created, TxID: b.TxID,
 				FeeBPS: b.FeeBPS, Pooled: b.Pooled, Expected: b.Expected, Archive: ev.Archive})
 		}
+	case "fee":
+		p.fee = ev.Fee
 	case "meta": // a compacted journal's counters
 		p.nextIndex, p.seq, p.stats.accepted, p.stats.solutions = ev.Index, ev.Seq, ev.Accepted, ev.Solutions
 	}

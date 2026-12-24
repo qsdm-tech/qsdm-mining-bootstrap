@@ -238,10 +238,14 @@ func TestLegacyJournalMigratesAndCompacts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	d1 := p.digest()
-	if d1 != rep.Digest {
-		t.Fatalf("the dry run and the real load disagree: %s vs %s", rep.Digest, d1)
+	// The first start with an older journal also records the published fee; all else is what the dry run read.
+	fee := p.fee
+	p.fee = nil
+	if d := p.digest(); d != rep.Digest || fee == nil {
+		t.Fatalf("the dry run and the real load disagree: %s vs %s (fee record %v)", rep.Digest, d, fee)
 	}
+	p.fee = fee
+	d1 := p.digest()
 	p.mu.Lock()
 	ok := len(p.shares) == 10 && p.nextIndex == 10 && p.seq == 4 && len(p.sess) == 1 && p.stats.accepted == 10 && p.stats.solutions == 3 &&
 		len(p.proofs) == 5 && len(p.batches) == 2 && p.batches[0].TxID == "pulse-x-1" && p.batches[1].Seq == 4
