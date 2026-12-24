@@ -164,23 +164,21 @@ type listedBatch struct {
 	WindowEntries int              `json:"window_entries"`
 }
 
-// uintParam reads an optional whole-number query parameter.
-func uintParam(r *http.Request, name string, def uint64) (uint64, error) {
-	s := r.URL.Query().Get(name)
-	if s == "" {
-		return def, nil
-	}
-	return strconv.ParseUint(s, 10, 64)
-}
-
 func (p *Pool) hBatches(w http.ResponseWriter, r *http.Request) {
-	from, err := uintParam(r, "from", 0)
-	limit, lerr := uintParam(r, "limit", defaultBatchLimit)
-	if err != nil || lerr != nil || limit == 0 {
+	from, limit := uint64(0), defaultBatchLimit
+	var err, lerr error
+	q := r.URL.Query()
+	if v := q.Get("from"); v != "" {
+		from, err = strconv.ParseUint(v, 10, 64)
+	}
+	if v := q.Get("limit"); v != "" {
+		limit, lerr = strconv.Atoi(v)
+	}
+	if err != nil || lerr != nil || limit < 1 {
 		fail(w, 400, "from and limit must be whole numbers, limit at least 1")
 		return
 	}
-	recs, err := p.Batches(from, int(min(limit, maxBatchLimit)))
+	recs, err := p.Batches(from, min(limit, maxBatchLimit))
 	if err != nil {
 		fail(w, 500, "batch archive: "+err.Error())
 		return
