@@ -192,7 +192,7 @@ func (p *Pool) checkArchive() error {
 }
 
 // compactLocked rewrites the journal as the shortest event list that replays to the current state: the kept
-// shares, the sessions, the proof IDs, the accepted batches (slim) and a meta event with the counters. It replays
+// shares, the sessions, the proof IDs, the accepted batches (slim), the published fee and a meta event with the counters. It replays
 // the new file into a fresh pool and compares state digests before it replaces the journal. Callers hold p.wmu (or
 // are loading). keep: where to keep the old journal as a hard link ("" none, "-" dry run: change nothing).
 func (p *Pool) compactLocked(keep string) (CompactReport, error) {
@@ -219,7 +219,7 @@ func (p *Pool) compactLocked(keep string) (CompactReport, error) {
 		}
 	}
 	rep.DroppedBatch = len(p.batches) - len(batches)
-	nextIndex, seq, acc, sol := p.nextIndex, p.seq, p.stats.accepted, p.stats.solutions
+	nextIndex, seq, acc, sol, fee := p.nextIndex, p.seq, p.stats.accepted, p.stats.solutions, p.fee
 	p.mu.Unlock()
 	sort.Slice(sess, func(i, j int) bool { return sess[i].id < sess[j].id })
 	sort.Strings(proofs)
@@ -251,6 +251,9 @@ func (p *Pool) compactLocked(keep string) (CompactReport, error) {
 		put(Event{Type: "batch", At: b.Created, Archive: b.Archive, Batch: &BatchRecord{Seq: b.Seq, Height: b.Height,
 			Created: b.Created, TxID: b.TxID, FeeBPS: b.FeeBPS, Pooled: b.Pooled, Expected: b.Expected}})
 	}
+	if fee != nil {
+		put(Event{Type: "fee", Fee: fee, At: time.Now().UTC()})
+	}
 	put(Event{Type: "meta", Index: nextIndex, Seq: seq, Accepted: acc, Solutions: sol, At: time.Now().UTC()})
 	if err == nil {
 		err = w.Flush()
@@ -270,7 +273,7 @@ func (p *Pool) compactLocked(keep string) (CompactReport, error) {
 	}
 	rep.EventsOut, rep.BytesOut = n, st.Size()
 
-	want := stateDigest(shares, sess, proofs, proofOwner, batches, nextIndex, seq, acc, sol)
+	want := stateDigest(shares, sess, proofs, proofOwner, batches, fee, nextIndex, seq, acc, sol)
 	q := newPool(p.cfg, p.key, nil)
 	if err := (&Journal{path: tmp}).Replay(q.apply); err != nil {
 		return rep, fmt.Errorf("replay compacted journal: %w", err)
@@ -317,13 +320,13 @@ func (p *Pool) digest() string {
 		proofs = append(proofs, id)
 	}
 	sort.Strings(proofs)
-	return stateDigest(p.shares, sess, proofs, p.proofs, p.batches, p.nextIndex, p.seq, p.stats.accepted, p.stats.solutions)
+	return stateDigest(p.shares, sess, proofs, p.proofs, p.batches, p.fee, p.nextIndex, p.seq, p.stats.accepted, p.stats.solutions)
 }
 
 // stateDigest hashes everything a restart must restore: shares in order, sessions and proofs sorted, accepted
-// batches in order with their expected payouts, and the counters.
+// batches in order with their expected payouts, the published fee and the counters.
 func stateDigest(shares []acceptedShare, sess []sessDigest, proofs []string, owner map[string]pulse.Address,
-	batches []batchSummary, nextIndex, seq, acc, sol uint64) string {
+	batches []batchSummary, fee *FeeRecord, nextIndex, seq, acc, sol uint64) string {
 	h := sha256.New()
 	w := bufio.NewWriter(h)
 	for _, s := range shares {
@@ -342,6 +345,9 @@ func stateDigest(shares []acceptedShare, sess []sessDigest, proofs []string, own
 		}
 		fmt.Fprintf(w, "b %d %d %d %q %d %d %d %s\n", b.Seq, b.Height, b.Created.UnixNano(), b.TxID, b.FeeBPS, b.Pooled,
 			b.Archive, strings.Join(pays, ","))
+	}
+	if fee != nil {
+		fmt.Fprintf(w, "f %d %d %q %d\n", fee.BPS, fee.NextBPS, fee.NextFrom, fee.NoticeDays)
 	}
 	fmt.Fprintf(w, "m %d %d %d %d\n", nextIndex, seq, acc, sol)
 	_ = w.Flush()

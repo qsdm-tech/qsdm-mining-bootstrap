@@ -13,6 +13,8 @@ Members mine with their own enrolled NVIDIA GPU and wallet, exactly as solo mine
 | Setting | Default | Meaning |
 | --- | --- | --- |
 | `fee_bps` | 0 | Pool fee in basis points. |
+| `fee_next_bps`, `fee_next_from` | none | An announced fee change and the time (RFC 3339) it starts. The pool does not start with a fee change that comes sooner than the published notice. |
+| `fee_notice_days` | 30 | The published notice for fee changes. It can be made longer, not shorter. |
 | `fee_to` | none: required | Fee recipient. At 0 bps it receives only dust that cannot be paid. |
 | `window_factor` | 8 | Window = newest shares worth this many times the network difficulty, frozen per job. Only the needed part of the oldest share counts. |
 | `floor_dust` | none: required | Payout floor. A smaller balance carries forward on chain until it reaches the floor; if its shares leave the window first, it becomes dust for the fee recipient. |

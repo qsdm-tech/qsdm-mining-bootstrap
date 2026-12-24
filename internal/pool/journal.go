@@ -37,6 +37,8 @@ type Event struct {
 	// Index is the next share index, Seq the last batch sequence.
 	Accepted  uint64 `json:"accepted,omitempty"`
 	Solutions uint64 `json:"solutions,omitempty"`
+	// fee: the fee the pool has published (feenotice.go).
+	Fee *FeeRecord `json:"fee,omitempty"`
 }
 
 // Journal is an append-only JSON-lines file, fsynced on every append.
