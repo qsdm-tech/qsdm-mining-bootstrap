@@ -41,7 +41,8 @@ A share is accepted when `SHA3(header || nonce || batch_root || mix_digest)` is 
 | `GET /info` | Pool ID and public key, fee, fee recipient, window factor, payout floor, mode (`preview`/`active`) and the chain status |
 | `GET /stats` | Miners and workers (10 min), share hashrate, the window target and how full it is |
 | `GET /window` | The current TIDES weights per address |
-| `GET /batches?from=<seq>` | Every signed settlement (body + ML-DSA-87 signature), verifiable with the pool's public key |
+| `GET /batches?from=<seq>&limit=<n>` | The signed settlements from `seq` on, oldest first (body + ML-DSA-87 signature), verifiable with the pool's public key. 20 at a time, at most 100; for the next page ask from the last `seq` + 1. `window_entries` is the length of the window log |
+| `GET /batches/<seq>` | One settlement in full, with the window log (`window_log`) to recompute its weights |
 | `GET /metrics` | Prometheus counters |
 
 Owed balances and carry-forward are kept by the chain, not the pool. They are read from the chain once the rule is active.

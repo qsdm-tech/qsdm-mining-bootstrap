@@ -10,6 +10,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/qsdm-tech/qsdm-mining-bootstrap/pulse"
 )
 
 // MaxBody bounds every request body (a registration carries a 2,592-byte
@@ -23,6 +25,7 @@ func (p *Pool) Handler() http.Handler {
 	m.HandleFunc("GET /pool/api/v1/stats", p.hStats)
 	m.HandleFunc("GET /pool/api/v1/window", p.hWindow)
 	m.HandleFunc("GET /pool/api/v1/batches", p.hBatches)
+	m.HandleFunc("GET /pool/api/v1/batches/{seq}", p.hBatch)
 	m.HandleFunc("GET /pool/api/v1/metrics", p.hMetrics)
 	m.HandleFunc("POST /pool/api/v1/register", p.hRegister)
 	m.HandleFunc("GET /pool/api/v1/work", p.hWork)
@@ -145,14 +148,67 @@ func (p *Pool) hWindow(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, 200, map[string]any{"job_id": j.ID, "window_target": j.WindowTarget, "filled": fill, "weights": ws})
 }
 
+// A batch's window log is most of its size (about 0.2 MB), so the list leaves it
+// out and GET /batches/{seq} returns it with the one batch.
+const (
+	defaultBatchLimit = 20
+	maxBatchLimit     = 100
+)
+
+// listedBatch is a batch as the list shows it: every signed field, and the
+// length of the window log in place of the log (the outer field hides the
+// embedded one of the same JSON name).
+type listedBatch struct {
+	BatchRecord
+	Window        []pulse.LogShare `json:"window_log,omitempty"`
+	WindowEntries int              `json:"window_entries"`
+}
+
+// uintParam reads an optional whole-number query parameter.
+func uintParam(r *http.Request, name string, def uint64) (uint64, error) {
+	s := r.URL.Query().Get(name)
+	if s == "" {
+		return def, nil
+	}
+	return strconv.ParseUint(s, 10, 64)
+}
+
 func (p *Pool) hBatches(w http.ResponseWriter, r *http.Request) {
-	from, _ := strconv.ParseUint(r.URL.Query().Get("from"), 10, 64)
-	recs, err := p.Batches(from, 100)
+	from, err := uintParam(r, "from", 0)
+	limit, lerr := uintParam(r, "limit", defaultBatchLimit)
+	if err != nil || lerr != nil || limit == 0 {
+		fail(w, 400, "from and limit must be whole numbers, limit at least 1")
+		return
+	}
+	recs, err := p.Batches(from, int(min(limit, maxBatchLimit)))
 	if err != nil {
 		fail(w, 500, "batch archive: "+err.Error())
 		return
 	}
-	writeJSON(w, 200, map[string]any{"pool_id": p.key.ID(), "batches": recs})
+	out := make([]listedBatch, len(recs))
+	for i, rec := range recs {
+		out[i] = listedBatch{BatchRecord: rec, WindowEntries: len(rec.Window)}
+	}
+	writeJSON(w, 200, map[string]any{"pool_id": p.key.ID(), "batches": out})
+}
+
+// hBatch returns one accepted settlement in full, with the window log.
+func (p *Pool) hBatch(w http.ResponseWriter, r *http.Request) {
+	seq, err := strconv.ParseUint(r.PathValue("seq"), 10, 64)
+	if err != nil {
+		fail(w, 400, "the batch number must be a whole number")
+		return
+	}
+	recs, err := p.Batches(seq, 1)
+	if err != nil {
+		fail(w, 500, "batch archive: "+err.Error())
+		return
+	}
+	if len(recs) == 0 || recs[0].Seq != seq {
+		fail(w, 404, "no such settled batch")
+		return
+	}
+	writeJSON(w, 200, map[string]any{"pool_id": p.key.ID(), "batch": recs[0]})
 }
 
 // Batches returns up to max accepted settlements with seq >= from, oldest first, read from the archive.
